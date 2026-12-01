@@ -16,13 +16,12 @@ on:
 
   schedule:
     # Morning Check-In:
-    # 03:55 UTC = 09:25 AM IST (Monday to Saturday)
-    - cron: '55 3 * * 1-6'
+    # 03:57 UTC = 09:27 AM IST (Monday to Saturday)
+    - cron: '57 3 * * 1-6'
 
     # Evening Check-Out:
-    # 13:05 UTC = 06:35 PM IST (Monday to Saturday)
-    # Scheduled at :05 to avoid GitHub's top-of-hour (:00) global runner queue delay
-    - cron: '5 13 * * 1-6'
+    # 12:57 UTC = 06:27 PM IST (Monday to Saturday)
+    - cron: '57 12 * * 1-6'
 
 jobs:
   attendance:
@@ -52,12 +51,20 @@ jobs:
             echo "ACTION=${{ github.event.inputs.action }}" >> $GITHUB_ENV
             echo "JITTER_FLAG=--no-jitter" >> $GITHUB_ENV
           else
-            # Automated cron schedule: determine by UTC hour
-            CURRENT_HOUR=$(date -u +%H)
-            if [ "$CURRENT_HOUR" -lt 8 ]; then
+            # Match by the exact cron expression that fired (never rely on runner clock drift)
+            SCHEDULE_EXPR="${{ github.event.schedule }}"
+            echo "Triggered by schedule: $SCHEDULE_EXPR (Runner UTC time: $(date -u +%H:%M))"
+            if [ "$SCHEDULE_EXPR" = "57 3 * * 1-6" ]; then
               echo "ACTION=checkin" >> $GITHUB_ENV
-            else
+            elif [ "$SCHEDULE_EXPR" = "57 12 * * 1-6" ]; then
               echo "ACTION=checkout" >> $GITHUB_ENV
+            else
+              CURRENT_HOUR=$(date -u +%H)
+              if [ "$CURRENT_HOUR" -lt 10 ] || [ "$CURRENT_HOUR" -ge 19 ]; then
+                echo "ACTION=checkin" >> $GITHUB_ENV
+              else
+                echo "ACTION=checkout" >> $GITHUB_ENV
+              fi
             fi
             echo "JITTER_FLAG=" >> $GITHUB_ENV
           fi
@@ -74,7 +81,7 @@ jobs:
           CHECKOUT_SELECTOR: ${{ secrets.CHECKOUT_SELECTOR }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MAX_JITTER_SECONDS: '600'
+          MAX_JITTER_SECONDS: '180'
           HEADLESS: 'True'
         run: |
           python checkin_bot.py --action ${{ env.ACTION }} ${{ env.JITTER_FLAG }}

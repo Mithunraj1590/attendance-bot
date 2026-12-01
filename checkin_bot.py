@@ -120,6 +120,39 @@ def find_and_click(page, custom_selector: str, candidate_selectors: list, action
     return False
 
 
+def _action_locator(page, patterns: list):
+    """Build a Playwright locator matching buttons/links/clickables for any pattern."""
+    selectors = ", ".join(
+        f'button:has-text("{p}"), a:has-text("{p}"), [role="button"]:has-text("{p}")'
+        for p in patterns
+    )
+    return page.locator(selectors)
+
+
+def _visible_action_count(locator) -> int:
+    """Count how many matched elements are currently visible."""
+    count = 0
+    for idx in range(locator.count()):
+        try:
+            if locator.nth(idx).is_visible(timeout=500):
+                count += 1
+        except Exception:
+            continue
+    return count
+
+
+def _verify_state_flipped(page, target_btn, opposite_btn, target_text: str, opposite_text: str, timeout_ms: int = 12000) -> bool:
+    """Wait for the UI to flip from target_text to opposite_text after clicking."""
+    deadline = time.time() + (timeout_ms / 1000.0)
+    while time.time() < deadline:
+        if _visible_action_count(opposite_btn) > 0:
+            return True
+        if _visible_action_count(target_btn) == 0:
+            return True
+        page.wait_for_timeout(1000)
+    return False
+
+
 def run_attendance(action: str, no_jitter: bool = False):
     """Main execution flow for login and attendance check-in/out."""
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -157,11 +190,13 @@ def run_attendance(action: str, no_jitter: bool = False):
         )
 
         page = context.new_page()
+        page.on("dialog", lambda dialog: (print(f"[*] Browser dialog: {dialog.message}"), dialog.accept()))
 
         try:
             print(f"[*] Navigating to {PORTAL_URL}...")
             page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(3000)
+            print(f"[*] Current URL after load: {page.url}")
 
             # --- STEP 1: LOGIN ---
             # Check if login form is present on the page
@@ -233,11 +268,21 @@ def run_attendance(action: str, no_jitter: bool = False):
                 # Wait for dashboard to appear
                 print("[*] Waiting for OpsHub dashboard to load...")
                 try:
-                    page.wait_for_selector('text=/Good morning|Check in|Check out/i', timeout=25000)
+                    page.wait_for_selector('text=/Good morning|Good afternoon|Good evening|Check in|Check out/i', timeout=25000)
                     print("[+] Dashboard loaded successfully!")
                 except Exception as e:
                     print(f"[*] Dashboard selector wait note: {e}")
                 page.wait_for_timeout(4000)
+                print(f"[*] Current URL after login: {page.url}")
+
+                # Verify login did not leave us on the login form
+                try:
+                    if page.locator('input[type="password"]').first.is_visible(timeout=1000):
+                        raise RuntimeError("Login failed: password field is still visible after submitting credentials.")
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
             else:
                 print("[+] Already logged into dashboard (no login form present).")
 
@@ -258,37 +303,32 @@ def run_attendance(action: str, no_jitter: bool = False):
                 opposite_text = "Check out" if action.lower() == "checkin" else "Check in"
                 custom_sel = CHECKIN_SELECTOR if action.lower() == "checkin" else CHECKOUT_SELECTOR
 
+                if action.lower() == "checkin":
+                    target_patterns = ['Check in', 'Check-in', 'Check In', 'Clock in', 'Punch in']
+                    opposite_patterns = ['Check out', 'Check-out', 'Check Out', 'Clock out', 'Punch out']
+                else:
+                    target_patterns = ['Check out', 'Check-out', 'Check Out', 'Clock out', 'Punch out']
+                    opposite_patterns = ['Check in', 'Check-in', 'Check In', 'Clock in', 'Punch in']
+
+                target_btn = _action_locator(page, target_patterns)
+                opposite_btn = _action_locator(page, opposite_patterns)
+
                 print(f"[*] Looking for '{target_text}' action...")
 
-                # First check if custom selector provided
                 if custom_sel:
                     clicked = find_and_click(page, custom_sel, [], target_text, timeout_ms=8000)
                     if not clicked:
                         raise RuntimeError(f"Could not click custom selector '{custom_sel}'.")
                 else:
-                    # Look for OpsHub center button or header button
-                    # Support multiple variations (Check in/Check-in, Check out/Check-out, Clock in/out)
-                    if action.lower() == "checkin":
-                        target_patterns = ['Check in', 'Check-in', 'Check In', 'Clock in', 'Punch in']
-                        opposite_patterns = ['Check out', 'Check-out', 'Check Out', 'Clock out', 'Punch out']
-                    else:
-                        target_patterns = ['Check out', 'Check-out', 'Check Out', 'Clock out', 'Punch out']
-                        opposite_patterns = ['Check in', 'Check-in', 'Check In', 'Clock in', 'Punch in']
-
-                    target_selectors = ", ".join([f'button:has-text("{p}"), a:has-text("{p}"), [role="button"]:has-text("{p}")' for p in target_patterns])
-                    opposite_selectors = ", ".join([f'button:has-text("{p}"), a:has-text("{p}"), [role="button"]:has-text("{p}")' for p in opposite_patterns])
-
-                    target_btn = page.locator(target_selectors)
-                    opposite_btn = page.locator(opposite_selectors)
-
                     t_count = target_btn.count()
                     o_count = opposite_btn.count()
-                    print(f"[*] Found {t_count} '{target_text}' button(s) and {o_count} '{opposite_text}' button(s).")
+                    t_vis = _visible_action_count(target_btn)
+                    o_vis = _visible_action_count(opposite_btn)
+                    print(f"[*] Found {t_count} '{target_text}' ({t_vis} visible) and {o_count} '{opposite_text}' ({o_vis} visible).")
 
-                    if t_count == 0 and o_count > 0:
-                        print(f"[✓] You are ALREADY in the correct state! '{opposite_patterns[0]}' is currently showing on dashboard.")
+                    if t_vis == 0 and o_vis > 0:
+                        print(f"[✓] Already in the desired state: '{opposite_text}' is currently active on dashboard.")
                     elif t_count == 0:
-                        # Fallback to broader case-insensitive regex
                         import re
                         regex_pat = re.compile(r'check\s*in' if action.lower() == 'checkin' else r'check\s*out', re.I)
                         broad_target = page.locator(f'text={regex_pat}')
@@ -305,8 +345,9 @@ def run_attendance(action: str, no_jitter: bool = False):
                             try:
                                 if btn.is_visible(timeout=2000):
                                     btn.scroll_into_view_if_needed()
+                                    btn_label = (btn.inner_text() or "").strip().replace("\n", " ")
                                     btn.click(timeout=5000)
-                                    print(f"[✓] Successfully clicked '{target_text}' button (element #{idx+1}).")
+                                    print(f"[✓] Clicked '{target_text}' button #{idx+1} (label='{btn_label}').")
                                     clicked = True
                                     page.wait_for_timeout(3000)
                                     break
@@ -314,20 +355,38 @@ def run_attendance(action: str, no_jitter: bool = False):
                                 print(f"[!] Could not click candidate #{idx+1}: {err}")
 
                         if not clicked:
-                            # Force click first match
                             target_btn.first.click(force=True, timeout=5000)
                             print(f"[✓] Force-clicked '{target_text}' button.")
                             page.wait_for_timeout(3000)
 
-                # Look for modal confirm button (e.g. "Confirm", "Yes", "OK") if a popup appears
-                confirm_candidates = [
-                    'button:has-text("Confirm")',
-                    'button:has-text("Yes")',
-                    'button:has-text("OK")',
-                    'button:has-text("Proceed")',
-                ]
-                find_and_click(page, "", confirm_candidates, "Modal Confirmation", timeout_ms=3000)
-                page.wait_for_timeout(2000)
+                        # Handle confirmation modal if one opened (including Submit or Confirm inside dialog)
+                        confirm_candidates = [
+                            '[role="dialog"] button:has-text("Confirm")',
+                            '[role="dialog"] button:has-text("Submit")',
+                            f'[role="dialog"] button:has-text("{target_text}")',
+                            'button:has-text("Confirm")',
+                            'button:has-text("Yes")',
+                            'button:has-text("OK")',
+                            'button:has-text("Proceed")',
+                        ]
+                        if find_and_click(page, "", confirm_candidates, "Modal Confirmation", timeout_ms=3000):
+                            page.wait_for_timeout(3000)
+
+                        # Verify the punch actually flipped the dashboard state
+                        if not _verify_state_flipped(page, target_btn, opposite_btn, target_text, opposite_text, timeout_ms=12000):
+                            visible_btns = []
+                            for b_idx in range(min(page.locator("button").count(), 15)):
+                                try:
+                                    b = page.locator("button").nth(b_idx)
+                                    if b.is_visible(timeout=200):
+                                        visible_btns.append((b.inner_text() or "").strip().replace("\n", " "))
+                                except Exception:
+                                    pass
+                            raise RuntimeError(
+                                f"Clicked '{target_text}', but dashboard did not switch to '{opposite_text}'. "
+                                f"Visible buttons: {visible_btns}"
+                            )
+                        print(f"[✓] Verified state flipped to '{opposite_text}'!")
 
             # Capture screenshot as proof
             page.screenshot(path=screenshot_path, full_page=False)
